@@ -1,0 +1,53 @@
+#version 450
+// Pass 2: SPH density via 2D poly6 kernel over 3x3 neighbor cells.
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer Particles {
+    vec4 pv[32768];
+    vec4 aux[32768];
+} pt;
+layout(std430, binding = 1) readonly buffer Counts { int count[]; } grid;
+layout(std430, binding = 2) readonly buffer Cells { int list[]; } cells;
+layout(binding = 3) uniform P {
+    float dt, g, h, h2, stiff, xsph, mass, W, H;
+    float mouseX, mouseY, mouseVX, mouseVY;
+    float clickX, clickY, clickImp;
+    int   emitStart, emitEnd;
+    float emitLevel, time;
+    int   gridW, gridH, cellK, activeN;
+    float heat;
+    float waterY;
+    float damp;
+    float totalN;
+} p;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= uint(p.totalN)) return;
+    vec4 pv = pt.pv[idx];
+    if (pv.x < -500.0) { pt.aux[idx].x = 0.0; return; }
+
+    // poly6 2D: W = 4/(pi h^8) (h^2-r^2)^3
+    float poly = 4.0 / (3.14159265 * pow(p.h, 8.0));
+    float rho = 0.0;
+    int cx = clamp(int(pv.x / p.h), 0, p.gridW - 1);
+    int cy = clamp(int(pv.y / p.h), 0, p.gridH - 1);
+    for (int oy = -1; oy <= 1; oy++) {
+        for (int ox = -1; ox <= 1; ox++) {
+            int nx = cx + ox, ny = cy + oy;
+            if (nx < 0 || ny < 0 || nx >= p.gridW || ny >= p.gridH) continue;
+            int cell = ny * p.gridW + nx;
+            int n = min(grid.count[cell], p.cellK);
+            for (int s = 0; s < n; s++) {
+                int j = cells.list[cell * p.cellK + s];
+                vec2 d = pv.xy - pt.pv[j].xy;
+                float r2 = dot(d, d);
+                if (r2 < p.h2) {
+                    float t = p.h2 - r2;
+                    rho += p.mass * poly * t * t * t;
+                }
+            }
+        }
+    }
+    pt.aux[idx].x = max(rho, 0.1);
+}

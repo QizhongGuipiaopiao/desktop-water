@@ -1,0 +1,63 @@
+#version 460
+// bubble nucleation sites inside the water volume; each site is compacted
+// into a small array that sph_force reads to apply a radial expansion force
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer Part { vec4 pv[2048]; vec4 bs[2048]; } bb;
+layout(std140, binding = 1) uniform BP {
+    float dt, time, heat, W, H, waterY;
+    float spawnProb, seed;
+} p;
+layout(std430, binding = 2) buffer SiteOut { vec4 s[256]; } so;
+layout(std430, binding = 3) buffer Cnt { uint n; uint spawns; } cnt;
+
+// sin-free hash: driver sin() at large args clusters fract() near 0 on some
+// GPUs, which made the spawn gate fire ~60x more often than intended
+float hash2(vec2 v) {
+    float x = fract((v.x * 12.9898 + v.y * 78.233) * 0.1031);
+    x *= x + 33.33;
+    x *= x + x;
+    return fract(x);
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= 2048u) return;
+    vec4 bs = bb.bs[idx];
+    if (bs.x <= 0.0) {
+        float r = hash2(vec2(float(idx), p.seed));
+        if (r < p.spawnProb) {
+            atomicAdd(cnt.spawns, 1u);
+            float r1 = hash2(vec2(float(idx) + 11.0, p.seed + 1.0));
+            float r2 = hash2(vec2(float(idx) + 29.0, p.seed + 3.0));
+            float r3 = hash2(vec2(float(idx) + 47.0, p.seed + 7.0));
+            float top = p.waterY + 6.0;
+            float bot = p.H - 4.0;
+            // stratified x (golden ratio) so bubbles spread evenly across the width;
+            // uniform depth so they appear through the whole column, not just bottom
+            float hx = fract(float(idx) * 0.6180339887 + r1 * 0.15);
+            bb.pv[idx] = vec4(4.0 + hx * (p.W - 8.0), mix(bot, top, r2), 0.0, 0.0);
+            bb.bs[idx] = vec4(2.6 + r3 * 1.6, 0.9, r3, 26000.0 + p.heat * 22000.0);
+        }
+        return;
+    }
+    bs.x -= p.dt;
+    vec4 pv = bb.pv[idx];
+    float rise = (55.0 + bs.y * 10.0 + p.heat * 45.0) * (0.7 + 0.6 * bs.z);  // per-bubble speed spread
+    pv.y -= rise * p.dt;
+    pv.x += sin(p.time * 2.0 + bs.z * 40.0) * 10.0 * p.dt;
+    bs.y = min(bs.y + (1.2 + p.heat * 2.4) * p.dt, 5.0);   // bubble grows (small cap)
+    if (pv.y < p.waterY + 2.0) {
+        // reached the surface: die immediately, no linger / no airborne frames;
+        // emit ONE burst site (clamped below the waterline) for the crown kick
+        bb.bs[idx] = vec4(0.0);
+        uint slot = atomicAdd(cnt.n, 1u);
+        if (slot < 256u) so.s[slot] = vec4(pv.x, p.waterY + 3.0, bs.y, -1.0);
+        return;
+    }
+    bb.pv[idx] = pv;
+    bb.bs[idx] = bs;
+    if (bs.x > 0.0) {
+        uint slot = atomicAdd(cnt.n, 1u);
+        if (slot < 256u) so.s[slot] = vec4(pv.xy, bs.y, bs.w);
+    }
+}

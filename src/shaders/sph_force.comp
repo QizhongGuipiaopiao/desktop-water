@@ -1,0 +1,247 @@
+#version 450
+// Pass 3: pressure (spiky gradient) + XSPH viscosity + gravity + mouse forces,
+// then semi-implicit Euler integration with screen boundaries.
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer Particles {
+    vec4 pv[32768];
+    vec4 aux[32768];
+} pt;
+layout(std430, binding = 1) readonly buffer Counts { int count[]; } grid;
+layout(std430, binding = 2) readonly buffer Cells { int list[]; } cells;
+layout(std430, binding = 4) readonly buffer SiteIn { vec4 s[256]; } so;
+layout(std430, binding = 5) readonly buffer CntIn { uint n; } cnt;
+// imported OBJ rigid body: xy = local hull point (already scaled), zw = outward normal
+struct BodyU {
+    vec2  pos;
+    float cosA, sinA;
+    float vx, vy, va, enabled;
+    uint  nHull;
+    float radius, pad0, pad1;
+    vec4  hull[64];
+};
+layout(std430, binding = 6) buffer Bodies { BodyU b[8]; } bodies;
+// toolbar world objects: faucet / sink / pipe (std430, 4 x vec4 each)
+struct ObjU { vec4 posDir; vec4 prm; vec4 prm2; vec4 pad; };
+layout(std430, binding = 7) readonly buffer Objs { ObjU o[12]; } ob;
+layout(std140, binding = 8) uniform OP { uint n; uint emitN; uint reserve; uint pad; } op;
+layout(binding = 3) uniform P {
+    float dt, g, h, h2, stiff, xsph, mass, W, H;
+    float mouseX, mouseY, mouseVX, mouseVY;
+    float clickX, clickY, clickImp;
+    int   emitStart, emitEnd;
+    float emitLevel, time;
+    int   gridW, gridH, cellK, activeN;
+    float heat;
+    float waterY;
+    float damp;
+    float totalN;
+} p;
+
+float hash2(vec2 v) {
+    float x = fract((v.x * 12.9898 + v.y * 78.233) * 0.1031);
+    x *= x + 33.33;
+    x *= x + x;
+    return fract(x);
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= uint(p.totalN)) return;
+    vec4 pv = pt.pv[idx];
+    if (pv.x < -500.0) return;
+    float rhoi = max(pt.aux[idx].x, 0.1);
+    float Pi = max(p.stiff * (rhoi - 1.0), 0.0);   // clamp negative: no tensile instability
+
+    float poly = 4.0 / (3.14159265 * pow(p.h, 8.0));
+    float spiky = -30.0 / (3.14159265 * pow(p.h, 5.0));
+    vec2 acc = vec2(0.0, p.g);
+    vec2 xsph = vec2(0.0);
+
+    int cx = clamp(int(pv.x / p.h), 0, p.gridW - 1);
+    int cy = clamp(int(pv.y / p.h), 0, p.gridH - 1);
+    for (int oy = -1; oy <= 1; oy++) {
+        for (int ox = -1; ox <= 1; ox++) {
+            int nx = cx + ox, ny = cy + oy;
+            if (nx < 0 || ny < 0 || nx >= p.gridW || ny >= p.gridH) continue;
+            int cell = ny * p.gridW + nx;
+            int n = min(grid.count[cell], p.cellK);
+            for (int s = 0; s < n; s++) {
+                int j = cells.list[cell * p.cellK + s];
+                if (j == int(idx)) continue;
+                vec4 q = pt.pv[j];
+                vec2 d = pv.xy - q.xy;
+                float r2 = dot(d, d);
+                if (r2 >= p.h2 || r2 < 1e-8) continue;
+                float r = sqrt(r2);
+                float rhoj = max(pt.aux[j].x, 0.1);
+                float Pj = max(p.stiff * (rhoj - 1.0), 0.0);
+                // spiky gradient pressure
+                float gw = spiky * (p.h - r) * (p.h - r) / r;
+                acc -= d * (p.mass * (Pi / (rhoi * rhoi) + Pj / (rhoj * rhoj)) * gw);
+                // XSPH velocity smoothing
+                float t = p.h2 - r2;
+                float w = poly * t * t * t;
+                xsph += (q.zw - pv.zw) * (p.mass / rhoj * w);
+            }
+        }
+    }
+
+    // mouse drag: water near the cursor is pulled toward cursor velocity
+    vec2 dm = pv.xy - vec2(p.mouseX, p.mouseY);
+    float rm2 = dot(dm, dm);
+    if (rm2 < 3600.0) {
+        float fall = exp(-rm2 / 1800.0);
+        acc += (vec2(p.mouseVX, p.mouseVY) - pv.zw) * (4.0 * fall);
+    }
+    // click: radial blast + upward kick
+    if (p.clickImp > 0.0) {
+        vec2 dc = pv.xy - vec2(p.clickX, p.clickY);
+        float rc = length(dc);
+        if (rc < 70.0 && rc > 0.001) {
+            float fall = 1.0 - rc / 70.0;
+            acc += (dc / rc) * (p.clickImp * fall);
+            acc.y -= p.clickImp * 0.5 * fall;
+        }
+    }
+
+    // boiling: heat-driven nucleation agitation near the bottom
+    float bh = p.heat * p.heat;
+    if (bh > 0.001) {
+        float n = hash2(pv.xy + vec2(p.time * 7.0));
+        float nb = smoothstep(p.H - 34.0, p.H - 6.0, pv.y);
+        acc.y -= bh * nb * (600.0 + 1400.0 * n);
+        acc.x += bh * nb * (n - 0.5) * 900.0;
+    }
+
+    // bubble cavities: radial expansion force around each nucleation site;
+    // a negative strength marks a bursting site -> surface crown kick
+    uint ns = min(cnt.n, 256u);
+    for (uint s = 0; s < ns; s++) {
+        vec4 st = so.s[s];
+        vec2 db = pv.xy - st.xy;
+        float R = st.z * 2.0;
+        float r2b = dot(db, db);
+        if (r2b < R * R * 4.0) {
+            float fall = exp(-r2b / (R * R));
+            float rb = sqrt(max(r2b, 1e-4));
+            float pop = st.w < 0.0 ? 1.0 : 0.0;
+            float strength = pop > 0.5 ? 5000.0 : st.w;
+            acc += (db / rb) * strength * fall;
+            acc.y -= strength * 0.15 * fall;
+            if (pop > 0.5 && pv.y < p.waterY + 24.0) {
+                acc.y -= 5200.0 * fall;                 // pop: eject a small crown (single-frame site)
+                acc.x += (db.x / rb) * 1400.0 * fall;
+            }
+        }
+    }
+
+    // toolbar world objects: sink suction / absorption, pipe capsule pump
+    bool parked = false;
+    for (uint oi = 0u; oi < op.n; oi++) {
+        ObjU o = ob.o[oi];
+        if (o.prm2.y < 0.5) continue;
+        int ty = int(o.prm.x);
+        vec2 d = pv.xy - o.posDir.xy;
+        float r2 = dot(d, d);
+        if (ty == 1) {                                    // sink
+            float R = o.prm.y;
+            if (r2 < R * R * 9.0) {
+                float r = sqrt(max(r2, 1e-4));
+                acc -= (d / r) * o.prm.z * exp(-r2 / (R * R));
+            }
+            if (r2 < R * R * 0.25) parked = true;         // absorbed -> back to reserve
+        } else if (ty == 2) {                             // open trough: carries caught water
+            vec2 ax = o.posDir.zw;
+            float t = clamp(dot(d, ax), -o.prm2.x, o.prm2.x);
+            vec2 q = d - ax * t;
+            float q2 = dot(q, q);
+            float R = o.prm.y;
+            if (q2 < R * R) {
+                float fall = 1.0 - sqrt(q2) / R;
+                acc += ax * o.prm.z * fall;               // pump transports toward outlet B
+                acc -= q * (o.prm.z * 0.05 * fall) / max(R, 1.0);
+                acc.y -= p.g * 0.85 * fall;               // mostly supported, water rests on the floor
+            }
+        }
+    }
+
+    vec2 v = pv.zw + acc * p.dt;
+    v += xsph * p.xsph;
+    v *= 1.0 - p.damp * p.dt;   // bulk viscosity (user adjustable): sloshing settles
+    // boiling splash: bursting bubbles eject droplets out of the surface
+    // (only while still submerged, so airborne droplets fall back ballistically)
+    float surfGate = smoothstep(p.waterY + 16.0, p.waterY + 2.0, pv.y) * step(p.waterY, pv.y);
+    if (bh > 0.25 && surfGate > 0.0) {
+        float n2 = hash2(pv.xy + vec2(p.time * 13.0 + 7.0));
+        if (n2 > 0.93) {
+            v.y -= (220.0 + 420.0 * n2) * bh;
+            v.x += (n2 - 0.5) * 160.0 * bh;
+        }
+    }
+    float sp = length(v);
+    if (sp > 1200.0) v *= 1200.0 / sp;
+    vec2 pos = pv.xy + v * p.dt;
+
+    // screen boundaries
+    if (pos.x < 1.0) { pos.x = 1.0; v.x *= -0.3; }
+    if (pos.x > p.W - 1.0) { pos.x = p.W - 1.0; v.x *= -0.3; }
+    if (pos.y < 1.0) { pos.y = 1.0; v.y *= -0.3; }
+    if (pos.y > p.H - 1.0) { pos.y = p.H - 1.0; v.y *= -0.2; v.x *= 0.98; }
+
+    // open trough walls: solid floor + closed inlet end A; top and outlet B open
+    for (uint oi = 0u; oi < op.n; oi++) {
+        ObjU o = ob.o[oi];
+        if (o.prm2.y < 0.5 || int(o.prm.x) != 2) continue;
+        vec2 ax = o.posDir.zw;
+        vec2 rel = pos - o.posDir.xy;
+        float t = dot(rel, ax);
+        vec2 nD = vec2(-ax.y, ax.x);                      // local +y = floor side
+        float s = dot(rel, nD);
+        float R = o.prm.y;
+        float depth = R * 0.55;
+        if (t > -o.prm2.x && t < o.prm2.x && s > depth && s < depth + 16.0) {
+            pos -= nD * (s - depth);                      // rest on the trough floor
+            float vn = dot(v, nD);
+            if (vn > 0.0) v -= nD * vn * 1.3;
+        }
+        if (t < -o.prm2.x && t > -o.prm2.x - 12.0 && s > -R && s < depth) {
+            pos += ax * (-o.prm2.x - t);                  // closed inlet end A
+            float vn = dot(v, -ax);
+            if (vn > 0.0) v += ax * vn * 1.3;
+        }
+    }
+
+    // solid hulls: eject water that ended up inside a model, match its surface
+    // velocity so the body drags fluid along and splashes on impact
+    for (uint bi = 0u; bi < 8u; bi++) {
+        BodyU body = bodies.b[bi];
+        if (body.enabled < 0.5 || body.nHull == 0u) continue;
+        vec2 rel = pos - body.pos;
+        if (dot(rel, rel) < body.radius * body.radius) {
+            vec2 q = vec2(rel.x * body.cosA + rel.y * body.sinA,
+                         -rel.x * body.sinA + rel.y * body.cosA);
+            float maxS = -1e9;
+            vec2 bestN = vec2(0.0, 1.0);
+            for (uint i = 0u; i < body.nHull && i < 64u; i++) {
+                vec4 e = body.hull[i];
+                float s = dot(q - e.xy, e.zw);
+                if (s > maxS) { maxS = s; bestN = e.zw; }
+            }
+            if (maxS < 0.0) {
+                vec2 nw = vec2(bestN.x * body.cosA - bestN.y * body.sinA,
+                               bestN.x * body.sinA + bestN.y * body.cosA);
+                pos += nw * (-maxS + 1.5);
+                vec2 r = pos - body.pos;
+                vec2 vb = vec2(body.vx, body.vy) + vec2(-body.va * r.y, body.va * r.x);
+                float relN = dot(v - vb, nw);
+                v -= nw * (relN * 1.4);
+                v += nw * 30.0;
+            }
+        }
+    }
+
+    if (parked) { pos = vec2(-1000.0); v = vec2(0.0); }
+    pt.pv[idx] = vec4(pos, v);
+    pt.aux[idx].y = length(v);
+}

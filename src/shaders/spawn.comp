@@ -1,0 +1,37 @@
+#version 450
+// Faucet emission: consume the CPU-filled spawn queue once per frame.
+// Each entry claims a parked reserve slot via atomicAdd (race-safe, bounded);
+// if the claimed slot is still active water the entry is dropped (pool full).
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer Particles {
+    vec4 pv[32768];
+    vec4 aux[32768];
+} pt;
+layout(binding = 3) uniform P {
+    float dt, g, h, h2, stiff, xsph, mass, W, H;
+    float mouseX, mouseY, mouseVX, mouseVY;
+    float clickX, clickY, clickImp;
+    int   emitStart, emitEnd;
+    float emitLevel, time;
+    int   gridW, gridH, cellK, activeN;
+    float heat;
+    float waterY;
+    float damp;
+    float totalN;
+} p;
+layout(std140, binding = 8) uniform OP { uint n; uint emitN; uint reserve; uint pad; } op;
+layout(std430, binding = 9) readonly buffer SpawnQ { vec4 q[256]; } sq;
+layout(std430, binding = 10) buffer Cursor { uint v; } cur;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= op.emitN) return;
+    uint c = atomicAdd(cur.v, 1u);
+    uint slot = uint(p.activeN) + (c % op.reserve);
+    if (slot >= 32768u) return;
+    if (pt.pv[slot].x < -500.0) {
+        pt.pv[slot] = sq.q[idx];
+        pt.aux[slot] = vec4(1.0, 0.0, 0.0, 0.0);
+    }
+}

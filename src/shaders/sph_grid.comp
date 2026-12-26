@@ -1,0 +1,54 @@
+#version 450
+// Pass 1: emit new particles at the left inlet + build spatial hash grid.
+// Fixed-capacity cell lists (no prefix sum needed).
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer Particles {
+    vec4 pv[32768];   // xy pos (screen px), zw velocity (px/s)
+    vec4 aux[32768];  // x density, y speed, z/w spare
+} pt;
+layout(std430, binding = 1) buffer Counts { int count[]; } grid;
+layout(std430, binding = 2) buffer Cells { int list[]; } cells;
+layout(binding = 3) uniform P {
+    float dt, g, h, h2, stiff, xsph, mass, W, H;
+    float mouseX, mouseY, mouseVX, mouseVY;
+    float clickX, clickY, clickImp;
+    int   emitStart, emitEnd;
+    float emitLevel, time;
+    int   gridW, gridH, cellK, activeN;
+    float heat;
+    float waterY;
+    float damp;
+    float totalN;
+} p;
+
+float hash2(vec2 v) {
+    float x = fract((v.x * 12.9898 + v.y * 78.233) * 0.1031);
+    x *= x + 33.33;
+    x *= x + x;
+    return fract(x);
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= uint(p.totalN)) return;
+
+    if (idx >= uint(p.emitStart) && idx < uint(p.emitEnd) && pt.pv[idx].x < -500.0) {
+        float r1 = hash2(vec2(float(idx), p.time));
+        float r2 = hash2(vec2(float(idx) + 31.0, p.time + 7.0));
+        float r3 = hash2(vec2(float(idx) + 57.0, p.time + 13.0));
+        pt.pv[idx] = vec4(2.0 + r1 * 26.0,
+                          p.H - 2.0 - r2 * p.emitLevel,
+                          10.0 + r3 * 24.0,
+                          (r1 - 0.5) * 10.0);
+        pt.aux[idx] = vec4(1.0, 0.0, 0.0, 0.0);
+    }
+
+    vec4 pv = pt.pv[idx];
+    if (pv.x < -500.0) return;   // not emitted yet
+    int cx = clamp(int(pv.x / p.h), 0, p.gridW - 1);
+    int cy = clamp(int(pv.y / p.h), 0, p.gridH - 1);
+    int cell = cy * p.gridW + cx;
+    int slot = atomicAdd(grid.count[cell], 1);
+    if (slot < p.cellK) cells.list[cell * p.cellK + slot] = int(idx);
+}

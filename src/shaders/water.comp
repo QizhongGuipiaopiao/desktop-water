@@ -1,0 +1,67 @@
+#version 450
+// 1D shallow-water "pipe model": 256 columns across the screen.
+// f[i] = volume flux crossing the left face of column i.
+// f[0] feeds from a source at the left edge of the screen.
+// Mouse stirring and click splashes inject momentum/height locally.
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer Sim {
+    float h[256];   // water height per column (pixels, from screen bottom)
+    float f[257];   // flux between columns (px^2/s)
+} sim;
+
+layout(binding = 1) uniform Params {
+    float dt;        // seconds per substep
+    float g;         // gravity (px/s^2)
+    float dx;        // column width (px)
+    float damping;   // flux damping per second
+    float source;    // left source water level (px)
+    float maxH;      // screen height / clamp
+    int   substeps;
+    float mouseX;    // cursor position (screen px)
+    float mouseVX;   // cursor velocity (px/s)
+    float mouseVY;
+    float mouseY;
+    float splashX;   // click splash center
+    float splashKick;// depression rate (px/s), decays on CPU
+    float time;
+} p;
+
+shared float sh[256];
+shared float sf[257];
+
+void main() {
+    uint i = gl_LocalInvocationID.x;
+    sh[i] = sim.h[i];
+    sf[i] = sim.f[i];
+    if (i == 255) sf[256] = 0.0;   // right wall: no outflow
+    barrier();
+
+    float damp = exp(-p.damping * p.dt);
+    float cx = float(i) * p.dx + p.dx * 0.5;
+
+    // mouse influence: only when the cursor is at/below the local surface
+    int mcol = clamp(int(p.mouseX / p.dx), 0, 255);
+    float surfAtMouse = p.maxH - sh[mcol];
+    float stir = (p.mouseY > surfAtMouse - 12.0) ? 1.0 : 0.0;
+    float gaussM = exp(-pow((cx - p.mouseX) / 70.0, 2.0)) * stir;
+    float gaussS = exp(-pow((cx - p.splashX) / 45.0, 2.0));
+
+    for (int s = 0; s < p.substeps; s++) {
+        // flux update: height difference + horizontal mouse drag
+        float hl = (i == 0) ? p.source : sh[i - 1];
+        sf[i] = damp * (sf[i] + p.dt * p.g * (hl - sh[i]));
+        sf[i] += p.dt * gaussM * p.mouseVX * 2.5;
+        if (i == 255) sf[256] = 0.0;
+        barrier();
+        // height update: net flux + vertical mouse push - click depression
+        float dh = p.dt * (sf[i] - sf[i + 1]) / p.dx;
+        dh += p.dt * gaussM * (-p.mouseVY) * 1.5;
+        dh -= p.dt * gaussS * p.splashKick;
+        sh[i] = clamp(sh[i] + dh, 0.0, p.maxH);
+        barrier();
+    }
+
+    sim.h[i] = sh[i];
+    sim.f[i] = sf[i];
+}

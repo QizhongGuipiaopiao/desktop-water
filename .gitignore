@@ -1,0 +1,13 @@
+# build outputs & local runtime data
+build/
+*.state
+*.log
+*.map
+*.spv
+disasm.txt
+
+# IDE / OS noise
+.vs/
+.vscode/
+*.user
+Thumbs.db
