@@ -1,5 +1,6 @@
 # build outputs & local runtime data
 build/
+installer/Output/
 *.state
 *.log
 *.map

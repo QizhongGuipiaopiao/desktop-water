@@ -29,6 +29,14 @@ SPH（光滑粒子流体动力学）模拟上万颗水粒子，metaball 等值�
   `DesktopWater.state`，退出时再存一次，下次打开原样恢复。
 - **层流水柱**：出水口/软管按静止间距相位连续发射，速度零抖动，水流聚束不喷溅。
 
+## 安装
+
+不想自己编译？到 [Releases](https://github.com/QizhongGuipiaopiao/desktop-water/releases)
+下载 `DesktopWater-Setup-1.0.0.exe` 双击安装：无需管理员权限（装在当前用户目录），
+可选创建桌面快捷方式与开机自启，卸载走系统“应用和功能”。安装包也可自行编译：
+装好 [Inno Setup 6](https://jrsoftware.org/isinfo.php) 后先跑 `build.bat`，再跑
+`ISCC installer\DesktopWater.iss`，产物在 `installer\Output\`。
+
 ## 环境要求
 
 | 依赖 | 说明 |
@@ -70,6 +78,7 @@ build.bat
 
 ```
 ├─ build.bat              一键构建（自动探测 MSVC / Vulkan SDK）
+├─ installer/DesktopWater.iss  Inno Setup 安装包脚本（产物在 installer/Output/）
 ├─ src/
 │  ├─ main.cpp            Win32 覆盖层、Vulkan 初始化、GDI+ 面板与工具箱、持久化
 │  ├─ model.h             刚体网格（盒/球/OBJ）、浮力与水中裁剪、环境反射绘制
