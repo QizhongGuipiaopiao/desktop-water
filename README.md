@@ -41,7 +41,7 @@ SPH（光滑粒子流体动力学）模拟上万颗水粒子，metaball 等值�
 ## 构建
 
 ```bat
-git clone https://github.com/<你的用户名>/desktop-water.git
+git clone https://github.com/QizhongGuipiaopiao/desktop-water.git
 cd desktop-water
 build.bat
 ```
