@@ -54,6 +54,8 @@ rc /nologo /fo build\app.res src\app.rc || exit /b 1
 "%SDK%\Bin\glslc.exe" src\shaders\water.frag -o build\water.frag.spv || exit /b 1
 "%SDK%\Bin\glslc.exe" src\shaders\particle.vert -o build\particle.vert.spv || exit /b 1
 "%SDK%\Bin\glslc.exe" src\shaders\particle.frag -o build\particle.frag.spv || exit /b 1
+"%SDK%\Bin\glslc.exe" src\shaders\residue.vert -o build\residue.vert.spv || exit /b 1
+"%SDK%\Bin\glslc.exe" src\shaders\residue.frag -o build\residue.frag.spv || exit /b 1
 "%SDK%\Bin\glslc.exe" src\shaders\bubbles.comp -o build\bubbles.comp.spv || exit /b 1
 "%SDK%\Bin\glslc.exe" src\shaders\bubble.vert -o build\bubble.vert.spv || exit /b 1
 "%SDK%\Bin\glslc.exe" src\shaders\bubble.frag -o build\bubble.frag.spv || exit /b 1

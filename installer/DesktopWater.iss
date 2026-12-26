@@ -4,7 +4,7 @@
 ; DesktopWater.state snapshot next to the exe without elevation.
 
 #define MyAppName "DesktopWater 桌面粒子水"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.1.0"
 #define MyAppPublisher "QizhongGuipiaopiao"
 #define MyAppURL "https://github.com/QizhongGuipiaopiao/desktop-water"
 #define MyAppExeName "DesktopWater.exe"

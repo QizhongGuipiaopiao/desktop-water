@@ -2,11 +2,13 @@
 // Faucet emission: consume the CPU-filled spawn queue once per frame.
 // Each entry claims a parked reserve slot via atomicAdd (race-safe, bounded);
 // if the claimed slot is still active water the entry is dropped (pool full).
+// The last op.pad entries are window-flow: they recycle scattered pool
+// particles instead, so the bottom-edge sheet keeps flowing forever.
 layout(local_size_x = 256) in;
 
 layout(std430, binding = 0) buffer Particles {
-    vec4 pv[32768];
-    vec4 aux[32768];
+    vec4 pv[1004096];
+    vec4 aux[1004096];
 } pt;
 layout(binding = 3) uniform P {
     float dt, g, h, h2, stiff, xsph, mass, W, H;
@@ -28,8 +30,15 @@ void main() {
     uint idx = gl_GlobalInvocationID.x;
     if (idx >= op.emitN) return;
     uint c = atomicAdd(cur.v, 1u);
+    if (idx >= op.emitN - op.pad) {
+        // window flow: fountain recycle -- move a pool particle to the edge
+        uint slot = (c * 2654435761u) % uint(p.activeN);
+        pt.pv[slot] = sq.q[idx];
+        pt.aux[slot] = vec4(1.0, 0.0, 0.0, 0.0);
+        return;
+    }
     uint slot = uint(p.activeN) + (c % op.reserve);
-    if (slot >= 32768u) return;
+    if (slot >= 1004096u) return;
     if (pt.pv[slot].x < -500.0) {
         pt.pv[slot] = sq.q[idx];
         pt.aux[slot] = vec4(1.0, 0.0, 0.0, 0.0);

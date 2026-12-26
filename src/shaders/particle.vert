@@ -2,8 +2,8 @@
 // Spray sprites: only isolated, fast particles (low SPH density) get a
 // bright droplet sprite on top of the metaball surface.
 layout(std430, binding = 0) readonly buffer Particles {
-    vec4 pv[32768];
-    vec4 aux[32768];
+    vec4 pv[1004096];
+    vec4 aux[1004096];
 } pt;
 layout(binding = 1) uniform RParams {
     vec2  screen;

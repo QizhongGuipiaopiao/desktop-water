@@ -4,8 +4,8 @@
 layout(local_size_x = 256) in;
 
 layout(std430, binding = 0) buffer Particles {
-    vec4 pv[32768];   // xy pos (screen px), zw velocity (px/s)
-    vec4 aux[32768];  // x density, y speed, z/w spare
+    vec4 pv[1004096];   // xy pos (screen px), zw velocity (px/s)
+    vec4 aux[1004096];  // x density, y speed, z/w spare
 } pt;
 layout(std430, binding = 1) buffer Counts { int count[]; } grid;
 layout(std430, binding = 2) buffer Cells { int list[]; } cells;

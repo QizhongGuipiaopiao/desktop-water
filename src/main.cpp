@@ -56,8 +56,9 @@ using std::max;
 #define IDI_APP 1   // application icon resource (src/app.rc)
 static const wchar_t* kClassName = L"DesktopWaterOverlay";
 static const UINT WM_TRAYICON = WM_APP + 1;
-static const int   kMaxParticles = 32768;
+static const int   kMaxParticles = 1004096;  // 100w active + parked reserve
 static const int   kMaxBubbles = 2048;
+static const int   kMaxResidue = 1024;  // rain-on-glass droplets + wet trails
 static const int   kCellK = 24;          // fixed cell list capacity
 static const float kH = 10.0f;           // SPH kernel radius (px)
 static const int   kSubsteps = 5;
@@ -88,13 +89,28 @@ struct UserParams {
 static UserParams g_user;
 static HWND g_panel = nullptr;
 static bool g_panelOpen = true;
-static int  g_panelW = 272, g_panelH = 486;
-static const int kPanelH0 = 486;          // panel height without a model
-static const int kPanelH1 = 620;          // panel height with the model section
+static bool g_panelFlow = true;           // stream pouring from the panel bottom
+static bool g_toolFlow = true;            // stream pouring from the toolbox bottom
+static float g_panelFlowAcc = 0, g_toolFlowAcc = 0;
+static uint32_t g_flowSeed = 0x9E3779B9u;   // rng for random drip spots along window bottoms
+struct ResidueDrop {
+    float x, y, r, age, ttl;
+    float type;        // 0 = glass drop, 1 = wet trail
+    float vy;          // slide speed (px/s), 0 = clinging
+    float wait;        // countdown until it may break loose again
+    float trailAcc;    // distance accumulator for trail dots
+};
+static ResidueDrop g_residue[kMaxResidue];
+static int g_residueN = 0;
+static float g_panelResAcc = 0, g_toolResAcc = 0;
+static int  g_panelW = 272, g_panelH = 530;
+static const int kPanelH0 = 530;          // panel height without a model
+static const int kPanelH1 = 664;          // panel height with the model section
 static float g_ps = 1.0f;                 // panel ui scale = dpi/96
-static float g_slider[8] = { 33, 86, 50, 67, 50, 0, 24, 35 };
+static float g_slider[9] = { 33, 86, 50, 67, 50, 0, 24, 35, 0 };
 static int  g_hover = -1, g_drag = -1;    // hit ids: 0-5 water slider,6 switch,7 color,8 collapse,
-                                          // 9 close,10 pill,11 dropzone,12/13 model slider,14 redrop,15 clear
+                                          // 9 close,10 pill,11 dropzone,12/13 model slider,14 redrop,15 clear,
+                                          // 16 particle-cap slider,17 panel flow switch
 static ULONG_PTR g_gdip = 0;
 static Model g_model;
 static Body  g_body;
@@ -183,6 +199,7 @@ struct Vk {
     Buffer readback;
     Buffer dbgBuf;
     Buffer bubDbg;
+    Buffer residueBuf;
 
     Image desktop;       // BGRA8 full-res background
     Image field;         // R32F metaball density field (quarter res)
@@ -194,16 +211,20 @@ struct Vk {
     VkDescriptorPool descPool = VK_NULL_HANDLE;
     VkDescriptorSetLayout sphLayout = VK_NULL_HANDLE, fieldGfxLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout waterGfxLayout = VK_NULL_HANDLE, sprayGfxLayout = VK_NULL_HANDLE;
+        VkDescriptorSetLayout residueGfxLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout bubCompLayout = VK_NULL_HANDLE, bubGfxLayout = VK_NULL_HANDLE;
     VkDescriptorSet sphSet = VK_NULL_HANDLE, fieldGfxSet = VK_NULL_HANDLE;
     VkDescriptorSet waterGfxSet = VK_NULL_HANDLE, sprayGfxSet = VK_NULL_HANDLE;
+    VkDescriptorSet residueGfxSet = VK_NULL_HANDLE;
     VkDescriptorSet bubCompSet = VK_NULL_HANDLE, bubGfxSet = VK_NULL_HANDLE;
     VkPipelineLayout sphPipeLayout = VK_NULL_HANDLE, fieldPipeLayout = VK_NULL_HANDLE;
     VkPipelineLayout waterPipeLayout = VK_NULL_HANDLE, sprayPipeLayout = VK_NULL_HANDLE;
+        VkPipelineLayout residuePipeLayout = VK_NULL_HANDLE;
     VkPipelineLayout bubCompPipeLayout = VK_NULL_HANDLE, bubGfxPipeLayout = VK_NULL_HANDLE;
     VkPipeline gridPipe = VK_NULL_HANDLE, densityPipe = VK_NULL_HANDLE, forcePipe = VK_NULL_HANDLE;
     VkPipeline spawnPipe = VK_NULL_HANDLE;
     VkPipeline fieldPipe = VK_NULL_HANDLE, waterPipe = VK_NULL_HANDLE, sprayPipe = VK_NULL_HANDLE;
+    VkPipeline residuePipe = VK_NULL_HANDLE;
     VkPipeline bubCompPipe = VK_NULL_HANDLE, bubGfxPipe = VK_NULL_HANDLE;
 };
 static Vk vk;
@@ -508,6 +529,7 @@ static void InitVulkan() {
     CreateBuffer(sizeof(ObjParams), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, host, vk.objParams, true);
     CreateBuffer(256 * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host, vk.spawnQBuf, true);
     CreateBuffer(4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, dev, vk.cursorBuf, false);
+    CreateBuffer((VkDeviceSize)kMaxResidue * 32, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host, vk.residueBuf, true);
     CreateBuffer(pixBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host, vk.staging[0], true);
     CreateBuffer(pixBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host, vk.staging[1], true);
     CreateBuffer(pixBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -614,7 +636,17 @@ static void InitVulkan() {
     lci.bindingCount = 2;
     lci.pBindings = pb;
     VK_CHECK(vkCreateDescriptorSetLayout(vk.dev, &lci, nullptr, &vk.sprayGfxLayout));
-
+    
+        // rain-on-glass residue: storage + params + desktop sampler (lens refraction)
+        VkDescriptorSetLayoutBinding rlb[3]{};
+        rlb[0] = { 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr };
+        rlb[1] = { 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
+                   VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
+        rlb[2] = { 2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
+        lci.bindingCount = 3;
+        lci.pBindings = rlb;
+        VK_CHECK(vkCreateDescriptorSetLayout(vk.dev, &lci, nullptr, &vk.residueGfxLayout));
+    
     VkDescriptorSetLayoutBinding bb[4]{};
     bb[0] = { 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
     bb[1] = { 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
@@ -629,22 +661,23 @@ static void InitVulkan() {
     VK_CHECK(vkCreateDescriptorSetLayout(vk.dev, &lci, nullptr, &vk.bubGfxLayout));
 
     VkDescriptorPoolSize sizes[3]{};
-    sizes[0] = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 18 };
-    sizes[1] = { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 7 };
-    sizes[2] = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 };
+    sizes[0] = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 19 };
+    sizes[1] = { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 8 };
+    sizes[2] = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3 };
     VkDescriptorPoolCreateInfo dpci{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-    dpci.maxSets = 6;
+    dpci.maxSets = 7;
     dpci.poolSizeCount = 3;
     dpci.pPoolSizes = sizes;
     VK_CHECK(vkCreateDescriptorPool(vk.dev, &dpci, nullptr, &vk.descPool));
 
-    VkDescriptorSetLayout layouts[6] = { vk.sphLayout, vk.fieldGfxLayout, vk.waterGfxLayout,
-                                         vk.sprayGfxLayout, vk.bubCompLayout, vk.bubGfxLayout };
+    VkDescriptorSetLayout layouts[7] = { vk.sphLayout, vk.fieldGfxLayout, vk.waterGfxLayout,
+                                         vk.sprayGfxLayout, vk.bubCompLayout, vk.bubGfxLayout,
+                                         vk.residueGfxLayout };
     VkDescriptorSetAllocateInfo dsai{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
     dsai.descriptorPool = vk.descPool;
-    dsai.descriptorSetCount = 6;
+    dsai.descriptorSetCount = 7;
     dsai.pSetLayouts = layouts;
-    VkDescriptorSet sets[6]{};
+    VkDescriptorSet sets[7]{};
     VK_CHECK(vkAllocateDescriptorSets(vk.dev, &dsai, sets));
     vk.sphSet = sets[0];
     vk.fieldGfxSet = sets[1];
@@ -652,6 +685,7 @@ static void InitVulkan() {
     vk.sprayGfxSet = sets[3];
     vk.bubCompSet = sets[4];
     vk.bubGfxSet = sets[5];
+    vk.residueGfxSet = sets[6];
 
     VkDescriptorBufferInfo partInfo{ vk.partBuf.buf, 0, vk.partBuf.size };
     VkDescriptorBufferInfo cntInfo{ vk.countsBuf.buf, 0, vk.countsBuf.size };
@@ -669,9 +703,10 @@ static void InitVulkan() {
     VkDescriptorBufferInfo opInfo{ vk.objParams.buf, 0, sizeof(ObjParams) };
     VkDescriptorBufferInfo sqInfo{ vk.spawnQBuf.buf, 0, vk.spawnQBuf.size };
     VkDescriptorBufferInfo curInfo{ vk.cursorBuf.buf, 0, vk.cursorBuf.size };
+    VkDescriptorBufferInfo resInfo{ vk.residueBuf.buf, 0, vk.residueBuf.size };
     VkDescriptorImageInfo deskInfo{ vk.sampler, vk.desktop.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
     VkDescriptorImageInfo fieldInfo{ vk.sampler, vk.field.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-    VkWriteDescriptorSet w[19]{};
+    VkWriteDescriptorSet w[22]{};
     for (auto& x : w) x = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
     w[0].dstSet = vk.sphSet; w[0].dstBinding = 0; w[0].descriptorCount = 1;
     w[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[0].pBufferInfo = &partInfo;
@@ -696,7 +731,10 @@ static void InitVulkan() {
     w[16] = w[3]; w[16].dstBinding = 8; w[16].pBufferInfo = &opInfo;
     w[17] = w[0]; w[17].dstBinding = 9; w[17].pBufferInfo = &sqInfo;
     w[18] = w[0]; w[18].dstBinding = 10; w[18].pBufferInfo = &curInfo;
-    vkUpdateDescriptorSets(vk.dev, 19, w, 0, nullptr);
+    w[19] = w[0]; w[19].dstSet = vk.residueGfxSet; w[19].dstBinding = 0; w[19].pBufferInfo = &resInfo;
+    w[20] = w[3]; w[20].dstSet = vk.residueGfxSet; w[20].dstBinding = 1; w[20].pBufferInfo = &rpInfo;
+    w[21] = w[6]; w[21].dstSet = vk.residueGfxSet; w[21].dstBinding = 2; w[21].pImageInfo = &deskInfo;
+    vkUpdateDescriptorSets(vk.dev, 22, w, 0, nullptr);
     VkWriteDescriptorSet w2{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
     w2.dstSet = vk.sprayGfxSet;
     w2.dstBinding = 1;
@@ -727,6 +765,8 @@ static void InitVulkan() {
     VK_CHECK(vkCreatePipelineLayout(vk.dev, &plci, nullptr, &vk.waterPipeLayout));
     plci.pSetLayouts = &vk.sprayGfxLayout;
     VK_CHECK(vkCreatePipelineLayout(vk.dev, &plci, nullptr, &vk.sprayPipeLayout));
+    plci.pSetLayouts = &vk.residueGfxLayout;
+    VK_CHECK(vkCreatePipelineLayout(vk.dev, &plci, nullptr, &vk.residuePipeLayout));
     plci.pSetLayouts = &vk.bubCompLayout;
     VK_CHECK(vkCreatePipelineLayout(vk.dev, &plci, nullptr, &vk.bubCompPipeLayout));
     plci.pSetLayouts = &vk.bubGfxLayout;
@@ -742,6 +782,8 @@ static void InitVulkan() {
                                         VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, 0, vk.mainPass, g_screenW, g_screenH);
     vk.sprayPipe = MakeGraphicsPipeline(vk.sprayPipeLayout, "particle.vert.spv", "particle.frag.spv",
                                         VK_PRIMITIVE_TOPOLOGY_POINT_LIST, 1, vk.mainPass, g_screenW, g_screenH);
+    vk.residuePipe = MakeGraphicsPipeline(vk.residuePipeLayout, "residue.vert.spv", "residue.frag.spv",
+                                          VK_PRIMITIVE_TOPOLOGY_POINT_LIST, 1, vk.mainPass, g_screenW, g_screenH);
     vk.bubCompPipe = MakeComputePipeline(vk.bubCompPipeLayout, "bubbles.comp.spv");
     vk.bubGfxPipe = MakeGraphicsPipeline(vk.bubGfxPipeLayout, "bubble.vert.spv", "bubble.frag.spv",
                                          VK_PRIMITIVE_TOPOLOGY_POINT_LIST, 1, vk.mainPass, g_screenW, g_screenH);
@@ -775,6 +817,12 @@ static void BarrierBuffers(VkCommandBuffer cmd, VkPipelineStageFlags src, VkPipe
     vkCmdPipelineBarrier(cmd, src, dst, 0, 0, nullptr, n, b, 0, nullptr);
 }
 
+static uint32_t FlowRand() {
+    g_flowSeed ^= g_flowSeed << 13;
+    g_flowSeed ^= g_flowSeed >> 17;
+    g_flowSeed ^= g_flowSeed << 5;
+    return g_flowSeed;
+}
 static void RenderFrame(const FrameInput& in) {
     float dt = in.dtRaw;
     if (dt > 1.0f / 30.0f) dt = 1.0f / 30.0f;
@@ -918,7 +966,147 @@ static void RenderFrame(const FrameInput& in) {
             }
         }
     } else g_hoseAcc = 0;
-    ObjParams op{ (uint32_t)on, (uint32_t)qn, (uint32_t)kReserve, 0 };
+    // control windows drip water along their whole bottom edge at random spots;
+    // these trailing entries recycle pool particles (op.pad) so it never runs dry
+    const float fv = 380.0f;
+    int flowN = 0;
+    // rain-on-glass: droplets cling to the screen where the water ran down;
+    // fat ones break loose and slide, leaving faint wet trails behind them
+    float surfY = (float)g_screenH - g_targetH;
+    auto wetSpot = [&](float lx, float rx, float by, float& acc) {
+        acc += 12.0f * dt;
+        while (acc >= 1.0f) {
+            acc -= 1.0f;
+            if (g_residueN >= kMaxResidue) break;
+            float span = surfY - by - 24.0f;
+            if (span < 12.0f) continue;
+            float r1 = FlowRand() * (1.0f / 4294967296.0f);
+            float r2 = FlowRand() * (1.0f / 4294967296.0f);
+            float r3 = FlowRand() * (1.0f / 4294967296.0f);
+            ResidueDrop& d = g_residue[g_residueN++];
+            d.x = lx + r1 * (rx - lx);
+            d.y = by + 12.0f + r2 * span;
+            d.r = 1.5f + r3 * r3 * 9.0f;   // many tiny beads, few fat drops
+            d.age = 0.0f;
+            d.ttl = 9.0f + r2 * 10.0f;
+            d.type = 0.0f;
+            d.vy = 0.0f;
+            d.wait = 0.5f + r3 * 3.0f;
+            d.trailAcc = 0.0f;
+        }
+    };
+    if (g_panelFlow && g_panelOpen && g_panel && IsWindowVisible(g_panel)) {
+        RECT wr{}; GetWindowRect(g_panel, &wr);
+        float lx = wr.left + 16.0f, rx = wr.right - 16.0f, by = (float)wr.bottom;
+        int lanes = (int)((rx - lx) / (2 * spacing));
+        if (lanes < 2) lanes = 2;
+        g_panelFlowAcc += fv / spacing * dt;
+        int n = (int)g_panelFlowAcc;
+        g_panelFlowAcc -= (float)n;
+        for (int e = 0; e < n && qn < 256; e++) {
+            float back = (g_panelFlowAcc + (n - 1 - e)) * spacing;
+            for (int l = 0; l < lanes && qn < 256; l++) {
+                float r1 = FlowRand() * (1.0f / 4294967296.0f);
+                float r2 = FlowRand() * (1.0f / 4294967296.0f);
+                float r3 = FlowRand() * (1.0f / 4294967296.0f);
+                sq[qn][0] = lx + r1 * (rx - lx);
+                sq[qn][1] = by + 2.0f + back + r2 * 6.0f;
+                sq[qn][2] = (r3 - 0.5f) * 30.0f;
+                sq[qn][3] = fv * (0.75f + 0.5f * r2);
+                qn++; flowN++;
+            }
+        }
+        wetSpot(lx, rx, by, g_panelResAcc);
+    } else { g_panelFlowAcc = 0; g_panelResAcc = 0; }
+    if (g_toolFlow && g_toolOpen && g_tool && IsWindowVisible(g_tool)) {
+        RECT wr{}; GetWindowRect(g_tool, &wr);
+        float lx = wr.left + 16.0f, rx = wr.right - 16.0f, by = (float)wr.bottom;
+        int lanes = (int)((rx - lx) / (2 * spacing));
+        if (lanes < 2) lanes = 2;
+        g_toolFlowAcc += fv / spacing * dt;
+        int n = (int)g_toolFlowAcc;
+        g_toolFlowAcc -= (float)n;
+        for (int e = 0; e < n && qn < 256; e++) {
+            float back = (g_toolFlowAcc + (n - 1 - e)) * spacing;
+            for (int l = 0; l < lanes && qn < 256; l++) {
+                float r1 = FlowRand() * (1.0f / 4294967296.0f);
+                float r2 = FlowRand() * (1.0f / 4294967296.0f);
+                float r3 = FlowRand() * (1.0f / 4294967296.0f);
+                sq[qn][0] = lx + r1 * (rx - lx);
+                sq[qn][1] = by + 2.0f + back + r2 * 6.0f;
+                sq[qn][2] = (r3 - 0.5f) * 30.0f;
+                sq[qn][3] = fv * (0.75f + 0.5f * r2);
+                qn++; flowN++;
+            }
+        }
+        wetSpot(lx, rx, by, g_toolResAcc);
+    } else { g_toolFlowAcc = 0; g_toolResAcc = 0; }
+    // rain-on-glass behaviour: fat drops randomly break loose, slide down with
+    // a wobble while shrinking and dotting a wet trail, then merge into the pool
+    for (int i = 0; i < g_residueN; i++) {
+        ResidueDrop& d = g_residue[i];
+        d.age += dt;
+        bool dead = d.age >= d.ttl;
+        if (d.type < 0.5f) {
+            if (d.vy > 0.0f) {
+                d.vy += 7.0f * dt;
+                if (d.vy > 48.0f) d.vy = 48.0f;
+                d.y += d.vy * dt;
+                d.x += sinf(d.age * 6.0f + d.r * 3.0f) * 3.0f * dt;
+                d.r -= 0.12f * dt;
+                d.trailAcc += d.vy * dt;
+                while (d.trailAcc >= 3.0f && g_residueN < kMaxResidue) {
+                    d.trailAcc -= 3.0f;
+                    ResidueDrop& tr = g_residue[g_residueN++];
+                    tr.x = d.x; tr.y = d.y - d.r;
+                    tr.r = d.r * 0.30f;
+                    if (tr.r < 0.8f) tr.r = 0.8f;
+                    tr.age = 0.0f; tr.ttl = 2.2f;
+                    tr.type = 1.0f; tr.vy = 0.0f; tr.wait = 1e9f; tr.trailAcc = 0.0f;
+                }
+                if (d.y >= surfY - 2.0f || d.r < 1.2f) dead = true;
+            } else if (d.wait > 0.0f) {
+                d.wait -= dt;
+            } else {
+                float r4 = FlowRand() * (1.0f / 4294967296.0f);
+                float pSlide = (d.r - 2.5f) * 0.10f;
+                if (pSlide < 0.02f) pSlide = 0.02f;
+                if (pSlide > 0.6f) pSlide = 0.6f;
+                if (r4 < pSlide && d.y < surfY - 40.0f) {
+                    d.vy = 8.0f + r4 * 60.0f;
+                    d.wait = 1.5f + r4 * 3.0f;
+                } else {
+                    d.wait = 1.0f + r4 * 2.5f;
+                }
+            }
+        }
+        if (dead) {
+            g_residue[i] = g_residue[g_residueN - 1];
+            g_residueN--; i--;
+        }
+    }
+    float* rb = (float*)vk.residueBuf.mapped;
+    for (int i = 0; i < kMaxResidue; i++) {
+        float* pv = rb + i * 4;
+        float* ax = rb + (kMaxResidue + i) * 4;
+        if (i < g_residueN) {
+            const ResidueDrop& d = g_residue[i];
+            float t = d.age / d.ttl;
+            float fade, rr = d.r;
+            if (d.type > 0.5f) {
+                fade = 1.0f - t;                       // trails dry out linearly
+            } else {
+                fade = t < 0.05f ? t / 0.05f : (t > 0.8f ? (1.0f - t) / 0.2f : 1.0f);
+                if (t > 0.8f) rr = d.r * (0.4f + 0.6f * (1.0f - t) / 0.2f);
+            }
+            pv[0] = d.x; pv[1] = d.y; pv[2] = 0; pv[3] = 0;
+            ax[0] = d.type; ax[1] = 0; ax[2] = rr; ax[3] = fade;
+        } else {
+            pv[0] = -1000.0f;
+            ax[3] = 0;
+        }
+    }
+    ObjParams op{ (uint32_t)on, (uint32_t)qn, (uint32_t)kReserve, (uint32_t)flowN };
     memcpy(vk.objParams.mapped, &op, sizeof(op));
     if (qn) memcpy(vk.spawnQBuf.mapped, sq, sizeof(float) * 4 * qn);
 
@@ -1076,6 +1264,10 @@ static void RenderFrame(const FrameInput& in) {
     vkCmdBindDescriptorSets(vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.sprayPipeLayout,
                             0, 1, &vk.sprayGfxSet, 0, nullptr);
     vkCmdDraw(vk.cmd, g_activeN + kReserve, 1, 0, 0);
+    vkCmdBindPipeline(vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.residuePipe);
+    vkCmdBindDescriptorSets(vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.residuePipeLayout,
+                            0, 1, &vk.residueGfxSet, 0, nullptr);
+    vkCmdDraw(vk.cmd, kMaxResidue, 1, 0, 0);
     // bubble sprites removed: cavities in the metaball field ARE the bubbles
     vkCmdEndRenderPass(vk.cmd);
 
@@ -1783,22 +1975,38 @@ static int PanelHit(float px, float py, float w, float h, float s) {
     if (!g_panelOpen || w < 120 * s) return 10;
     if (PanelIn(px, py, w - 30 * s, 10 * s, 22 * s, 22 * s)) return 9;
     if (PanelIn(px, py, w - 56 * s, 10 * s, 22 * s, 22 * s)) return 8;
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 7; i++) {
         float y = (56 + i * 44) * s;
-        if (PanelIn(px, py, 16 * s, y + 12 * s, w - 32 * s, 26 * s)) return i;
+        if (PanelIn(px, py, 16 * s, y + 12 * s, w - 32 * s, 26 * s)) return i == 6 ? 16 : i;
     }
-    if (PanelIn(px, py, w - 56 * s, 314 * s, 40 * s, 22 * s)) return 6;
-    if (PanelIn(px, py, 16 * s, 350 * s, 120 * s, 30 * s)) return 7;
-    if (PanelIn(px, py, 16 * s, 428 * s, w - 32 * s, 34 * s)) return 11;
+    if (PanelIn(px, py, w - 56 * s, 358 * s, 40 * s, 22 * s)) return 6;
+    if (PanelIn(px, py, 16 * s, 394 * s, 120 * s, 30 * s)) return 7;
+    if (PanelIn(px, py, 16 * s, 472 * s, w - 32 * s, 34 * s)) return 11;
     if (g_model.loaded) {
         for (int i = 0; i < 2; i++) {
-            float y = (474 + i * 44) * s;
+            float y = (518 + i * 44) * s;
             if (PanelIn(px, py, 16 * s, y + 12 * s, w - 32 * s, 26 * s)) return 12 + i;
         }
-        if (PanelIn(px, py, 16 * s, 560 * s, 116 * s, 30 * s)) return 14;
-        if (PanelIn(px, py, 140 * s, 560 * s, 116 * s, 30 * s)) return 15;
+        if (PanelIn(px, py, 16 * s, 604 * s, 116 * s, 30 * s)) return 14;
+        if (PanelIn(px, py, 140 * s, 604 * s, 116 * s, 30 * s)) return 15;
     }
+    float ffy = (g_model.loaded ? 640 : 514) * s;
+    if (PanelIn(px, py, w - 56 * s, ffy - 6 * s, 40 * s, 22 * s)) return 17;
     return -1;
+}
+// particle-cap slider (1w..100w) sets the settled water volume
+static void ApplyParticleCap() {
+    const float spacing = kH / 2.5f;
+    float cap = 10000.0f + 990000.0f * g_slider[8] / 100.0f;
+    float h = cap * spacing * spacing / g_screenW;
+    if (h < 8.0f) h = 8.0f;
+    if (h > g_screenH * 0.85f) h = g_screenH * 0.85f;
+    g_targetH = h;
+    int n = (int)(g_screenW * h / (spacing * spacing));
+    if (n > (int)cap) n = (int)cap;
+    if (n < 2048) n = 2048;
+    if (n > kMaxParticles - kReserve) n = kMaxParticles - kReserve;
+    g_activeN = n;
 }
 static void PanelApplySlider(int i) {
     float p = g_slider[i];
@@ -1810,6 +2018,7 @@ static void PanelApplySlider(int i) {
     else if (i == 5) g_user.heatSet = p / 100;
     else if (i == 6) g_body.density = 0.15f + p / 100 * 1.85f;
     else if (i == 7) g_body.scalePx = 30.0f + p / 100 * 170.0f;
+    else if (i == 8) ApplyParticleCap();
 }
 static void PanelSliderFromX(int i, float px, float w, float s) {
     float f = (px - 16 * s) / (w - 32 * s);
@@ -1822,6 +2031,7 @@ static int PanelSliderIndex(int hit) {
     if (hit >= 0 && hit <= 5) return hit;
     if (hit == 12) return 6;
     if (hit == 13) return 7;
+    if (hit == 16) return 8;
     return -1;
 }
 static void ApplyModelParams() {
@@ -1881,13 +2091,15 @@ struct SaveHead { uint32_t magic, ver; int32_t w, h, activeN; };
 static void SaveState() {
     FILE* f = nullptr;
     if (fopen_s(&f, StatePath().c_str(), "wb") != 0 || !f) return;
-    SaveHead hd{ 0x52545744u, 2, g_screenW, g_screenH, g_activeN };
+    SaveHead hd{ 0x52545744u, 3, g_screenW, g_screenH, g_activeN };
     fwrite(&hd, sizeof(hd), 1, f);
     fwrite(&g_user, sizeof(g_user), 1, f);
     fwrite(&g_targetH, sizeof(g_targetH), 1, f);
     fwrite(g_slider, sizeof(g_slider), 1, f);
     int32_t ui[2] = { g_panelOpen ? 1 : 0, g_toolOpen ? 1 : 0 };
     fwrite(ui, sizeof(ui), 1, f);
+    int32_t fl[2] = { g_panelFlow ? 1 : 0, g_toolFlow ? 1 : 0 };
+    fwrite(fl, sizeof(fl), 1, f);
     fwrite(g_world, sizeof(g_world), 1, f);
     for (int i = 0; i < kMaxTBodies; i++) {
         const TBody& t = g_tb[i];
@@ -1911,8 +2123,8 @@ static void RestoreState() {
     FILE* f = nullptr;
     if (fopen_s(&f, StatePath().c_str(), "rb") != 0 || !f) return;
     SaveHead hd{};
-    bool ok = fread(&hd, sizeof(hd), 1, f) == 1 && hd.magic == 0x52545744u && hd.ver == 2;
-    UserParams up{}; float th = 64; float sl[8]; int32_t ui[2];
+    bool ok = fread(&hd, sizeof(hd), 1, f) == 1 && hd.magic == 0x52545744u && hd.ver == 3;
+    UserParams up{}; float th = 64; float sl[9]; int32_t ui[2]; int32_t fl[2] = { 1, 1 };
     WorldObj wo[kMaxWorld];
     struct TBRec { int32_t meta[4]; Body body; float col[3]; };
     TBRec tr[kMaxTBodies];
@@ -1920,7 +2132,7 @@ static void RestoreState() {
     Body ib{}; float ic[3] = { 0.86f, 0.62f, 0.36f };
     if (ok) ok = fread(&up, sizeof(up), 1, f) == 1 && fread(&th, 4, 1, f) == 1 &&
                  fread(sl, sizeof(sl), 1, f) == 1 && fread(ui, sizeof(ui), 1, f) == 1 &&
-                 fread(wo, sizeof(wo), 1, f) == 1;
+                 fread(fl, sizeof(fl), 1, f) == 1 && fread(wo, sizeof(wo), 1, f) == 1;
     for (int i = 0; i < kMaxTBodies && ok; i++) ok = fread(&tr[i], sizeof(TBRec), 1, f) == 1;
     if (ok) {
         ok = fread(&loaded, 4, 1, f) == 1 && fread(&pl, 4, 1, f) == 1 && pl < 4096;
@@ -1930,7 +2142,7 @@ static void RestoreState() {
     // the water snapshot only fits when the screen size is unchanged
     bool sameScreen = hd.w == g_screenW && hd.h == g_screenH;
     int an = hd.activeN;
-    if (an < 2048) an = 2048; if (an > kMaxParticles) an = kMaxParticles;
+    if (an < 2048) an = 2048; if (an > kMaxParticles - kReserve) an = kMaxParticles - kReserve;
     std::vector<float> pv;
     if (ok && sameScreen) {
         pv.resize((size_t)an * 4);
@@ -1947,6 +2159,8 @@ static void RestoreState() {
     memcpy(g_slider, sl, sizeof(sl));
     if (g_slider[0] < 20.0f) g_slider[0] = 20.0f;
     g_panelOpen = ui[0] != 0; g_toolOpen = ui[1] != 0;
+    g_panelFlow = fl[0] != 0; g_toolFlow = fl[1] != 0;
+    ApplyParticleCap();
     for (int i = 0; i < kMaxWorld; i++) {
         WorldObj o = wo[i];
         if (o.type < -1 || o.type > OT_SPHERE) o = WorldObj();
@@ -1980,18 +2194,25 @@ static void RestoreState() {
     }
     if (!pv.empty()) {
         g_activeN = an;
-        memcpy(vk.staging[0].mapped, pv.data(), sizeof(float) * 4 * an);
+        // dedicated upload buffer: a 100w snapshot can exceed the screen-sized staging
+        Buffer up{};
+        CreateBuffer((VkDeviceSize)an * 16, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, up, true);
+        memcpy(up.mapped, pv.data(), sizeof(float) * 4 * an);
         VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         VK_CHECK(vkBeginCommandBuffer(vk.cmd, &bi));
         VkBufferCopy bc{ 0, 0, (VkDeviceSize)an * 16 };
-        vkCmdCopyBuffer(vk.cmd, vk.staging[0].buf, vk.partBuf.buf, 1, &bc);
+        vkCmdCopyBuffer(vk.cmd, up.buf, vk.partBuf.buf, 1, &bc);
         VK_CHECK(vkEndCommandBuffer(vk.cmd));
         VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
         si.commandBufferCount = 1; si.pCommandBuffers = &vk.cmd;
         VK_CHECK(vkQueueSubmit(vk.queue, 1, &si, vk.fence));
         VK_CHECK(vkWaitForFences(vk.dev, 1, &vk.fence, VK_TRUE, UINT64_MAX));
         VK_CHECK(vkResetFences(vk.dev, 1, &vk.fence));
+        vkUnmapMemory(vk.dev, up.mem);
+        vkDestroyBuffer(vk.dev, up.buf, nullptr);
+        vkFreeMemory(vk.dev, up.mem, nullptr);
         g_waterRestored = true;
     }
     if (g_panel) { SetTimer(g_panel, 1, 15, nullptr); InvalidateRect(g_panel, nullptr, FALSE); }
@@ -2095,39 +2316,41 @@ static void PanelPaint(HWND hwnd, HDC hdc) {
             if (g_hover == 9) { GraphicsPath hp; PanelRoundRect(hp, cx2, cy2, 22 * s, 22 * s, 6 * s); SolidBrush hb(Color(255, 46, 50, 59)); g.FillPath(&hb, &hp); }
             g.DrawLine(&glyph, cx2 + 7 * s, cy2 + 7 * s, cx2 + 15 * s, cy2 + 15 * s);
             g.DrawLine(&glyph, cx2 + 15 * s, cy2 + 7 * s, cx2 + 7 * s, cy2 + 15 * s);
-            const wchar_t* names[6] = { L"浓稠度", L"透明度", L"折射", L"反光", L"气泡量", L"温度" };
-            for (int i = 0; i < 6; i++) {
+            const wchar_t* names[7] = { L"浓稠度", L"透明度", L"折射", L"反光", L"气泡量", L"温度", L"粒子上限" };
+            for (int i = 0; i < 7; i++) {
                 bool dis = (i == 5 && g_user.followCPU);
                 wchar_t vb[16];
-                if (dis) wcscpy_s(vb, L"CPU"); else swprintf_s(vb, L"%d%%", (int)g_slider[i]);
-                PanelDrawSlider(g, fLab, fSmall, i, i, (56 + i * 44) * s, w, s, names[i], vb, dis);
+                if (dis) wcscpy_s(vb, L"CPU");
+                else if (i == 6) swprintf_s(vb, L"%.1fw", (10000.0f + 990000.0f * g_slider[8] / 100.0f) / 10000.0f);
+                else swprintf_s(vb, L"%d%%", (int)g_slider[i]);
+                PanelDrawSlider(g, fLab, fSmall, i == 6 ? 16 : i, i == 6 ? 8 : i, (56 + i * 44) * s, w, s, names[i], vb, dis);
             }
-            RectF slr(16 * s, 316 * s, w - 80 * s, 18 * s);
+            RectF slr(16 * s, 360 * s, w - 80 * s, 18 * s);
             g.DrawString(L"跟随 CPU 温度", -1, &fLab, slr, nullptr, &txt);
-            float sx = w - 56 * s, sy = 314 * s, sw = 40 * s, sh = 22 * s;
+            float sx = w - 56 * s, sy = 358 * s, sw = 40 * s, sh = 22 * s;
             GraphicsPath sp; PanelRoundRect(sp, sx, sy, sw, sh, sh / 2);
             SolidBrush sb(g_user.followCPU ? Color(255, 76, 194, 255) : Color(255, 51, 54, 62));
             g.FillPath(&sb, &sp);
             float kx = g_user.followCPU ? sx + sw - sh + 3 * s : sx + 3 * s;
             SolidBrush kb(Color(255, 245, 247, 250));
             g.FillEllipse(&kb, kx, sy + 3 * s, sh - 6 * s, sh - 6 * s);
-            GraphicsPath cb; PanelRoundRect(cb, 16 * s, 350 * s, 120 * s, 30 * s, 8 * s);
+            GraphicsPath cb; PanelRoundRect(cb, 16 * s, 394 * s, 120 * s, 30 * s, 8 * s);
             SolidBrush cbb(Color(255, g_hover == 7 ? 46 : 38, g_hover == 7 ? 50 : 41, g_hover == 7 ? 59 : 48));
             g.FillPath(&cbb, &cb);
             StringFormat cen; cen.SetAlignment(StringAlignmentCenter); cen.SetLineAlignment(StringAlignmentCenter);
-            RectF cr(16 * s, 350 * s, 120 * s, 30 * s);
+            RectF cr(16 * s, 394 * s, 120 * s, 30 * s);
             g.DrawString(L"水颜色…", -1, &fLab, cr, &cen, &txt);
-            GraphicsPath swp; PanelRoundRect(swp, 144 * s, 350 * s, w - 160 * s, 30 * s, 8 * s);
+            GraphicsPath swp; PanelRoundRect(swp, 144 * s, 394 * s, w - 160 * s, 30 * s, 8 * s);
             SolidBrush swb(Color(255, (int)(g_user.tint[0] * 255), (int)(g_user.tint[1] * 255), (int)(g_user.tint[2] * 255)));
             g.FillPath(&swb, &swp);
             Pen swborder(Color(90, 255, 255, 255), 1.0f);
             g.DrawPath(&swborder, &swp);
             // ---- OBJ model: drop target + physics parameters ----
             Pen div(Color(255, 48, 51, 58), 1.0f);
-            g.DrawLine(&div, 16 * s, 400 * s, w - 16 * s, 400 * s);
-            RectF mr(16 * s, 406 * s, w - 32 * s, 18 * s);
+            g.DrawLine(&div, 16 * s, 444 * s, w - 16 * s, 444 * s);
+            RectF mr(16 * s, 450 * s, w - 32 * s, 18 * s);
             g.DrawString(L"OBJ 模型 · 与水交互", -1, &fLab, mr, nullptr, &txt);
-            GraphicsPath dz; PanelRoundRect(dz, 16 * s, 428 * s, w - 32 * s, 34 * s, 8 * s);
+            GraphicsPath dz; PanelRoundRect(dz, 16 * s, 472 * s, w - 32 * s, 34 * s, 8 * s);
             SolidBrush dzb(Color(255, g_hover == 11 ? 44 : 34, g_hover == 11 ? 48 : 37, g_hover == 11 ? 56 : 44));
             g.FillPath(&dzb, &dz);
             Pen dzp(Color(255, 76, 194, 255), 1.2f * s);
@@ -2137,7 +2360,7 @@ static void PanelPaint(HWND hwnd, HDC hdc) {
             dzf.SetAlignment(StringAlignmentCenter);
             dzf.SetLineAlignment(StringAlignmentCenter);
             dzf.SetTrimming(StringTrimmingEllipsisPath);
-            RectF dzr(22 * s, 428 * s, w - 44 * s, 34 * s);
+            RectF dzr(22 * s, 472 * s, w - 44 * s, 34 * s);
             if (g_model.loaded)
                 g.DrawString(g_model.name.c_str(), -1, &fLab, dzr, &dzf, &acc);
             else if (!g_modelMsg.empty())
@@ -2148,13 +2371,23 @@ static void PanelPaint(HWND hwnd, HDC hdc) {
                 wchar_t db[24], sb2[24];
                 swprintf_s(db, L"%.2f", g_body.density);
                 swprintf_s(sb2, L"%d px", (int)g_body.scalePx);
-                PanelDrawSlider(g, fLab, fSmall, 12, 6, 474 * s, w, s, L"密度（水=1）", db, false);
-                PanelDrawSlider(g, fLab, fSmall, 13, 7, 518 * s, w, s, L"模型大小", sb2, false);
-                PanelDrawButton(g, fLab, 14, 16 * s, 560 * s, 116 * s, 30 * s, s, L"重新掉落");
-                PanelDrawButton(g, fLab, 15, 140 * s, 560 * s, 116 * s, 30 * s, s, L"清除模型");
+                PanelDrawSlider(g, fLab, fSmall, 12, 6, 518 * s, w, s, L"密度（水=1）", db, false);
+                PanelDrawSlider(g, fLab, fSmall, 13, 7, 562 * s, w, s, L"模型大小", sb2, false);
+                PanelDrawButton(g, fLab, 14, 16 * s, 604 * s, 116 * s, 30 * s, s, L"重新掉落");
+                PanelDrawButton(g, fLab, 15, 140 * s, 604 * s, 116 * s, 30 * s, s, L"清除模型");
             }
-            RectF fr(16 * s, (g_model.loaded ? 596 : 470) * s, w - 32 * s, 16 * s);
+            float ffy = (g_model.loaded ? 640 : 514) * s;
+            RectF fr(16 * s, ffy, w - 120 * s, 16 * s);
             g.DrawString(L"Ctrl+Shift+P 显示 / 隐藏", -1, &fSmall, fr, nullptr, &sub);
+            RectF flr(w - 104 * s, ffy, 44 * s, 16 * s);
+            g.DrawString(L"流水", -1, &fSmall, flr, nullptr, g_panelFlow ? &acc : &sub);
+            float fsx = w - 56 * s, fsy = ffy - 6 * s, fsw = 40 * s, fsh = 22 * s;
+            GraphicsPath fsp; PanelRoundRect(fsp, fsx, fsy, fsw, fsh, fsh / 2);
+            SolidBrush fsb(g_panelFlow ? Color(255, 76, 194, 255) : Color(255, 51, 54, 62));
+            g.FillPath(&fsb, &fsp);
+            float fkx = g_panelFlow ? fsx + fsw - fsh + 3 * s : fsx + 3 * s;
+            SolidBrush fkb(Color(255, 245, 247, 250));
+            g.FillEllipse(&fkb, fkx, fsy + 3 * s, fsh - 6 * s, fsh - 6 * s);
         }
     }
     BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
@@ -2209,6 +2442,7 @@ static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (hit == 11) { PickModelFile(hwnd); return 0; }
         if (hit == 14) { SpawnModelBody(); return 0; }
         if (hit == 15) { ClearModel(); return 0; }
+        if (hit == 17) { g_panelFlow = !g_panelFlow; InvalidateRect(hwnd, nullptr, FALSE); return 0; }
         int si = PanelSliderIndex(hit);
         if (si >= 0) {
             g_drag = hit; SetCapture(hwnd);
@@ -2437,6 +2671,8 @@ static int ToolHit(float px, float py, float w, float h, float s) {
         if (bodySel && g_tb[g_selBody].mode != 0) return -1;
         return 32;
     }
+    float ffy = (bodyLike ? (270 + ns * 44 + 138) : 470) * s;
+    if (PanelIn(px, py, w - 56 * s, ffy - 6 * s, 40 * s, 22 * s)) return 46;
     return -1;
 }
 static void ToolDrawSlider(Graphics& g, Gdiplus::Font& fLab, Gdiplus::Font& fSmall,
@@ -2661,8 +2897,18 @@ static void ToolPaint(HWND hwnd, HDC hdc) {
                 if (ToolChipCount() > 0)
                     ToolDrawButton(g, fLab, 29, 128 * s, 402 * s, 108 * s, 30 * s, s, L"清空全部");
             }
-            RectF fr(16 * s, ((g_selBody >= 0 || g_selImport) ? (270 + ToolSliderCount() * 44 + 138) : 470) * s, w - 32 * s, 16 * s);
+            float ffy = ((g_selBody >= 0 || g_selImport) ? (270 + ToolSliderCount() * 44 + 138) : 470) * s;
+            RectF fr(16 * s, ffy, w - 120 * s, 16 * s);
             g.DrawString(L"Ctrl+Shift+T 显示 / 隐藏", -1, &fSmall, fr, nullptr, &sub);
+            RectF flr(w - 104 * s, ffy, 44 * s, 16 * s);
+            g.DrawString(L"流水", -1, &fSmall, flr, nullptr, g_toolFlow ? &acc : &sub);
+            float fsx = w - 56 * s, fsy = ffy - 6 * s, fsw = 40 * s, fsh = 22 * s;
+            GraphicsPath fsp; PanelRoundRect(fsp, fsx, fsy, fsw, fsh, fsh / 2);
+            SolidBrush fsb(g_toolFlow ? Color(255, 76, 194, 255) : Color(255, 51, 54, 62));
+            g.FillPath(&fsb, &fsp);
+            float fkx = g_toolFlow ? fsx + fsw - fsh + 3 * s : fsx + 3 * s;
+            SolidBrush fkb(Color(255, 245, 247, 250));
+            g.FillEllipse(&fkb, fkx, fsy + 3 * s, fsh - 6 * s, fsh - 6 * s);
         }
     }
     BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
@@ -2747,6 +2993,7 @@ static LRESULT CALLBACK ToolProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
+        if (hit == 46) { g_toolFlow = !g_toolFlow; InvalidateRect(hwnd, nullptr, FALSE); return 0; }
         if (hit == 28) {
             if (g_selImport) { ClearModel(); g_selImport = false; }
             else if (g_selWorld >= 0) { g_world[g_selWorld] = WorldObj(); g_selWorld = -1; }
@@ -2878,17 +3125,6 @@ static void CreateOverlayWindow(HINSTANCE hInst) {
                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
-static float QueryTaskbarWaterLevel() {
-    APPBARDATA abd{};
-    abd.cbSize = sizeof(abd);
-    if (SHAppBarMessage(ABM_GETTASKBARPOS, &abd)) {
-        RECT rc = abd.rc;
-        if (abd.uEdge == ABE_BOTTOM) return (float)(g_screenH - rc.top);
-        if (abd.uEdge == ABE_TOP) return (float)(g_screenH - rc.bottom);
-    }
-    return 64.0f;
-}
-
 // ---------------------------------------------------------------------------
 // main loop
 // ---------------------------------------------------------------------------
@@ -2901,15 +3137,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     g_screenW = GetSystemMetrics(SM_CXSCREEN);
     g_screenH = GetSystemMetrics(SM_CYSCREEN);
-    g_targetH = QueryTaskbarWaterLevel();
-    if (g_targetH < 8.0f) g_targetH = 8.0f;
-    if (g_targetH > g_screenH * 0.5f) g_targetH = g_screenH * 0.5f;
-
-    // particle count so settled volume = screen width * taskbar height
-    const float spacing = kH / 2.5f;
-    g_activeN = (int)(g_screenW * g_targetH / (spacing * spacing));
-    if (g_activeN < 2048) g_activeN = 2048;
-    if (g_activeN > kMaxParticles) g_activeN = kMaxParticles;
+    // settled volume follows the particle-cap slider (1w..100w)
+    ApplyParticleCap();
     g_gridW = (int)ceilf(g_screenW / kH);
     g_gridH = (int)ceilf(g_screenH / kH);
     g_fieldW = g_screenW / 2;

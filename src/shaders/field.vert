@@ -2,8 +2,8 @@
 // Metaball splat: each fluid particle adds a gaussian blob into the
 // low-res density field (additive blending, R32F target).
 layout(std430, binding = 0) readonly buffer Particles {
-    vec4 pv[32768];
-    vec4 aux[32768];
+    vec4 pv[1004096];
+    vec4 aux[1004096];
 } pt;
 layout(binding = 1) uniform F {
     float fieldW, fieldH, amp, sigma, pointSize;
